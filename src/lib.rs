@@ -455,6 +455,71 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn timeout_with_callbacks_keeps_partial_stdout_and_stderr() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            let req: serde_json::Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+            let id = req.get("id").unwrap().as_str().unwrap().to_string();
+            let out1 = base64::engine::general_purpose::STANDARD.encode("part1-");
+            let out2 = base64::engine::general_purpose::STANDARD.encode("part2");
+            let err1 = base64::engine::general_purpose::STANDARD.encode("warn1");
+            for f in [
+                format!("{{\"id\":\"{id}\",\"ok\":true,\"result\":{{\"cmdId\":\"c1\"}}}}\n"),
+                format!("{{\"type\":\"cmd.data\",\"cmdId\":\"c1\",\"stream\":\"stdout\",\"base64\":\"{out1}\"}}\n"),
+                format!("{{\"type\":\"cmd.data\",\"cmdId\":\"c1\",\"stream\":\"stderr\",\"base64\":\"{err1}\"}}\n"),
+                format!("{{\"type\":\"cmd.data\",\"cmdId\":\"c1\",\"stream\":\"stdout\",\"base64\":\"{out2}\"}}\n"),
+            ] {
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(f.into())).await.unwrap();
+            }
+            if let Some(Ok(kill_msg)) = ws.next().await {
+                if let Ok(req) = serde_json::from_str::<serde_json::Value>(&kill_msg.into_text().unwrap_or_default()) {
+                    if let Some(kid) = req.get("id").and_then(|v| v.as_str()) {
+                        let _ = ws
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                format!("{{\"id\":\"{kid}\",\"ok\":true,\"result\":{{}}}}\n").into(),
+                            ))
+                            .await;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        let resp = CreateSandboxResponse {
+            sandbox_id: "sb".into(),
+            kind: "sandbox".into(),
+            control_url: format!("ws://127.0.0.1:{ws_port}/control/sb"),
+            expires_at: "".into(),
+            stream_url: None,
+            recording_url: None,
+        };
+        let sbx = Sandbox::from_response(
+            Arc::new(HttpTransport::new(HttpOptions::new("k", "http://127.0.0.1:1")).unwrap()),
+            resp,
+            Some(5000),
+        )
+        .unwrap();
+        sbx.connect().await.unwrap();
+
+        let seen = Arc::new(Mutex::new(String::new()));
+        let seen_c = seen.clone();
+        let mut opts = RunOptions::new();
+        opts.timeout_ms = Some(150);
+        opts.on_stdout = Some(Arc::new(move |s: &str| seen_c.lock().unwrap().push_str(s)));
+
+        let res = sbx.commands().run("sleep", opts).await.unwrap();
+        assert!(res.timed_out);
+        assert_eq!(res.exit_code, -1);
+        assert_eq!(res.stdout, "part1-part2");
+        assert_eq!(res.stderr, "warn1");
+        assert_eq!(*seen.lock().unwrap(), "part1-part2");
+    }
 }
 
 #[cfg(test)]

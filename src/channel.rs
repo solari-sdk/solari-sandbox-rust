@@ -33,6 +33,7 @@ const CONNECT_TIMEOUT_MS: u64 = 15_000;
 const CONNECT_MAX_ATTEMPTS: u32 = 3;
 const CONNECT_RETRY_BASE_MS: u64 = 150;
 const MAX_ORPHAN_FRAMES: usize = 1024;
+const RX_BUFFER_SHRINK_THRESHOLD: usize = 64 * 1024;
 
 /// A v2 async STREAM frame delivered to a registered handler.
 #[derive(Debug, Clone)]
@@ -83,14 +84,80 @@ impl ChannelState {
     /// Feed a raw text chunk from the socket: accumulate, split on `\n`, trim,
     /// dispatch each non-empty line. Public for unit tests of the split logic.
     fn feed(&self, chunk: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.rx_buffer.push_str(chunk);
-        loop {
-            let Some(nl) = inner.rx_buffer.find('\n') else { break };
-            let line: String = inner.rx_buffer.drain(..=nl).collect();
-            let line = line.trim().to_string();
-            if !line.is_empty() {
-                dispatch(&mut inner, &line);
+        if chunk.is_empty() {
+            return;
+        }
+        let mut parsed: Vec<Value> = Vec::new();
+        let buffered_lines: Option<Vec<String>> = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.rx_buffer.is_empty() {
+                if let Some(last_nl) = chunk.as_bytes().iter().rposition(|&b| b == b'\n') {
+                    let tail = &chunk[last_nl + 1..];
+                    if !tail.is_empty() {
+                        inner.rx_buffer.push_str(tail);
+                    }
+                    None
+                } else {
+                    inner.rx_buffer.push_str(chunk);
+                    return;
+                }
+            } else {
+                let scan_from = inner.rx_buffer.len();
+                inner.rx_buffer.push_str(chunk);
+                let mut start = 0;
+                let mut scan = scan_from;
+                let mut lines = Vec::new();
+                while let Some(rel) =
+                    inner.rx_buffer.as_bytes()[scan..].iter().position(|&b| b == b'\n')
+                {
+                    let nl = scan + rel;
+                    let line = inner.rx_buffer[start..nl].trim();
+                    if !line.is_empty() {
+                        lines.push(line.to_string());
+                    }
+                    start = nl + 1;
+                    scan = start;
+                }
+                if start == 0 {
+                    return;
+                }
+                if start == inner.rx_buffer.len() {
+                    inner.rx_buffer.clear();
+                    if inner.rx_buffer.capacity() > RX_BUFFER_SHRINK_THRESHOLD {
+                        inner.rx_buffer.shrink_to(RX_BUFFER_SHRINK_THRESHOLD);
+                    }
+                } else {
+                    inner.rx_buffer.drain(..start);
+                }
+                Some(lines)
+            }
+        };
+
+        match buffered_lines {
+            None => {
+                let last_nl = chunk.as_bytes().iter().rposition(|&b| b == b'\n').unwrap();
+                for raw in chunk[..last_nl].split('\n') {
+                    let line = raw.trim();
+                    if !line.is_empty() {
+                        if let Ok(v) = serde_json::from_str::<Value>(line) {
+                            parsed.push(v);
+                        }
+                    }
+                }
+            }
+            Some(lines) => {
+                for line in lines {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        parsed.push(v);
+                    }
+                }
+            }
+        }
+
+        if !parsed.is_empty() {
+            let mut inner = self.inner.lock().unwrap();
+            for v in parsed {
+                dispatch(&mut inner, v);
             }
         }
     }
@@ -100,6 +167,8 @@ impl ChannelState {
         let mut inner = self.inner.lock().unwrap();
         inner.ws_open = false;
         inner.writer = None;
+        inner.rx_buffer.clear();
+        inner.rx_buffer.shrink_to(0);
         let pend: Vec<Pending> = inner.pending.drain().map(|(_, p)| p).collect();
         // Dropping frame handler senders wakes command waiters (recv -> None).
         inner.frame_handlers.clear();
@@ -112,29 +181,29 @@ impl ChannelState {
     }
 }
 
-/// Route one parsed line to the correct frame kind. Mirrors `dispatch` in
+fn take_string(obj: &mut serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    match obj.remove(key) {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// Route one parsed frame to the correct frame kind. Mirrors `dispatch` in
 /// transport.ts: async `type` frames first, then `id`-correlated RPC replies.
-fn dispatch(inner: &mut Inner, line: &str) {
-    let v: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(_) => return, // ignore non-JSON noise
-    };
+fn dispatch(inner: &mut Inner, v: Value) {
+    let Value::Object(mut obj) = v else { return };
 
     // (3) v2 async STREAM frame — `type` must be a string.
-    if let Some(Value::String(typ)) = v.get("type") {
-        let typ = typ.clone();
-        let stream_id = v
-            .get("cmdId")
-            .and_then(Value::as_str)
-            .or_else(|| v.get("ptyId").and_then(Value::as_str))
-            .or_else(|| v.get("watchId").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
+    if let Some(typ) = take_string(&mut obj, "type") {
+        let stream_id = take_string(&mut obj, "cmdId")
+            .or_else(|| take_string(&mut obj, "ptyId"))
+            .or_else(|| take_string(&mut obj, "watchId"))
+            .unwrap_or_default();
         let frame = AsyncFrame {
             typ: typ.clone(),
-            stream: v.get("stream").and_then(Value::as_str).map(String::from),
-            base64: v.get("base64").and_then(Value::as_str).map(String::from),
-            exit_code: v.get("exitCode").and_then(Value::as_i64),
+            stream: take_string(&mut obj, "stream"),
+            base64: take_string(&mut obj, "base64"),
+            exit_code: obj.get("exitCode").and_then(Value::as_i64),
         };
         let key = (typ, stream_id);
         if let Some(tx) = inner.frame_handlers.get(&key) {
@@ -147,23 +216,22 @@ fn dispatch(inner: &mut Inner, line: &str) {
     }
 
     // Everything else needs a string `id`.
-    let Some(Value::String(id)) = v.get("id") else { return };
-    let id = id.clone();
+    let Some(id) = take_string(&mut obj, "id") else { return };
 
     // (2) v1 streamed-exec frame: route by id. The core surface registers no v1
     // handlers, so we simply must not crash on these.
-    if let Some(Value::String(_)) = v.get("stream") {
+    if matches!(obj.get("stream"), Some(Value::String(_))) {
         return;
     }
 
     // (1) JSON-RPC reply.
     if let Some(p) = inner.pending.remove(&id) {
-        let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let ok = obj.get("ok").and_then(Value::as_bool).unwrap_or(false);
         if ok {
-            let result = v.get("result").cloned().unwrap_or(Value::Null);
+            let result = obj.remove("result").unwrap_or(Value::Null);
             let _ = p.resolve.send(Ok(result));
         } else {
-            let (message, code) = normalize_rpc_error(v.get("error"));
+            let (message, code) = normalize_rpc_error(obj.get("error"));
             let _ = p.resolve.send(Err(SolariError::Action {
                 method: p.method,
                 message,
@@ -687,5 +755,38 @@ mod tests {
         ch.feed_for_test("{\"id\":\"99\",\"stream\":\"stdout\",\"data\":\"x\"}\n"); // v1 — ignored
         ch.feed_for_test("{\"nothing\":true}\n");
         // reaching here without panic is the assertion.
+    }
+
+    #[tokio::test]
+    async fn packed_and_split_frames_dispatch_in_order() {
+        let ch = channel();
+        let (id1, rx1) = ch.call_prepare_for_test("a");
+        let (id2, rx2) = ch.call_prepare_for_test("b");
+        let (id3, rx3) = ch.call_prepare_for_test("c");
+        let (id4, rx4) = ch.call_prepare_for_test("d");
+        let f1 = format!("{{\"id\":\"{id1}\",\"ok\":true,\"result\":1}}\n");
+        let f2 = format!("{{\"id\":\"{id2}\",\"ok\":true,\"result\":2}}\r\n");
+        let f3 = format!("{{\"id\":\"{id3}\",\"ok\":true,\"result\":3}}\n");
+        let f4 = format!("{{\"id\":\"{id4}\",\"ok\":true,\"result\":4}}\n");
+        // Fast path with trailing partial frame -> buffered path with multiple frames + partial -> final completion.
+        ch.feed_for_test(&format!("{f1}{}", &f2[..10]));
+        ch.feed_for_test(&format!("{}{f3}{}", &f2[10..], &f4[..8]));
+        ch.feed_for_test(&f4[8..]);
+        assert_eq!(rx1.await.unwrap().unwrap(), serde_json::json!(1));
+        assert_eq!(rx2.await.unwrap().unwrap(), serde_json::json!(2));
+        assert_eq!(rx3.await.unwrap().unwrap(), serde_json::json!(3));
+        assert_eq!(rx4.await.unwrap().unwrap(), serde_json::json!(4));
+    }
+
+    #[tokio::test]
+    async fn partial_frame_before_disconnect_does_not_corrupt_next_session() {
+        let ch = channel();
+        // Simulate a socket dropping mid-frame (no trailing newline).
+        ch.feed_for_test("{\"id\":\"1\",\"ok\":tr");
+        ch.state.fail_all("Control channel closed");
+        // First complete frame after reconnect must parse cleanly.
+        let (id, rx) = ch.call_prepare_for_test("ping");
+        ch.feed_for_test(&format!("{{\"id\":\"{id}\",\"ok\":true,\"result\":\"pong\"}}\n"));
+        assert_eq!(rx.await.unwrap().unwrap(), serde_json::json!("pong"));
     }
 }
