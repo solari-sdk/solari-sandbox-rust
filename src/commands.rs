@@ -223,10 +223,17 @@ async fn drain(
     let mut out_dec = Utf8Stream::default();
     let mut err_dec = Utf8Stream::default();
     let (mut out_raw, mut err_raw): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
-    let mirror = |o: &str, e: &str| {
+    let append_partial = |is_err: bool, chunk: &str| {
+        if chunk.is_empty() {
+            return;
+        }
         if let Some(p) = &partial {
             if let Ok(mut g) = p.lock() {
-                *g = (o.to_string(), e.to_string());
+                if is_err {
+                    g.1.push_str(chunk);
+                } else {
+                    g.0.push_str(chunk);
+                }
             }
         }
     };
@@ -266,7 +273,7 @@ async fn drain(
                         cb(&text);
                     }
                 }
-                mirror(&stdout, &stderr);
+                append_partial(is_err, &text);
             }
             "cmd.exit" => {
                 let exit_code = frame.exit_code.unwrap_or(0);
@@ -309,30 +316,40 @@ pub(crate) struct Utf8Stream {
 impl Utf8Stream {
     pub(crate) fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
-        let mut out = String::new();
-        loop {
-            match std::str::from_utf8(&self.pending) {
+        let mut out = String::with_capacity(self.pending.len());
+        let mut pos = 0;
+        while pos < self.pending.len() {
+            match std::str::from_utf8(&self.pending[pos..]) {
                 Ok(s) => {
                     out.push_str(s);
-                    self.pending.clear();
+                    pos = self.pending.len();
                     break;
                 }
                 Err(e) => {
                     let valid = e.valid_up_to();
-                    out.push_str(std::str::from_utf8(&self.pending[..valid]).unwrap_or(""));
+                    if valid > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[pos..pos + valid]).unwrap_or(""),
+                        );
+                        pos += valid;
+                    }
                     match e.error_len() {
                         Some(n) => {
                             out.push('\u{FFFD}');
-                            self.pending.drain(..valid + n);
+                            pos += n;
                         }
                         None => {
                             // An incomplete character at the end: wait for the next chunk.
-                            self.pending.drain(..valid);
                             break;
                         }
                     }
                 }
             }
+        }
+        if pos == self.pending.len() {
+            self.pending.clear();
+        } else if pos > 0 {
+            self.pending.drain(..pos);
         }
         out
     }
@@ -373,6 +390,31 @@ mod utf8_tests {
         let mut dec = Utf8Stream::default();
         assert_eq!(dec.push(b"a\xffb"), "a\u{FFFD}b");
         assert_eq!(dec.finish(), "");
+    }
+
+    #[test]
+    fn binary_chunks_match_lossy_utf8_and_preserve_split_sequences() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"head\xff\xfe\x80mid");
+        data.extend_from_slice("漢字🙂".as_bytes());
+        data.extend_from_slice(&[0xff; 4096]);
+        data.extend_from_slice(b"tail");
+        // Split right inside a 4-byte emoji (🙂 = F0 9F 99 82).
+        let emoji = "🙂".as_bytes();
+        let mut first = data.clone();
+        first.extend_from_slice(&emoji[..2]);
+        let mut second = emoji[2..].to_vec();
+        second.extend_from_slice(b"\xffend");
+
+        let mut expected_bytes = first.clone();
+        expected_bytes.extend_from_slice(&second);
+        let expected = String::from_utf8_lossy(&expected_bytes).into_owned();
+
+        let mut dec = Utf8Stream::default();
+        let mut actual = dec.push(&first);
+        actual.push_str(&dec.push(&second));
+        actual.push_str(&dec.finish());
+        assert_eq!(actual, expected);
     }
 }
 
